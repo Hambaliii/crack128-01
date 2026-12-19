@@ -2,223 +2,213 @@ import os
 from math import gcd, isqrt
 
 
-def _sieve(limit):
-    flags = bytearray(b"\x01") * (limit + 1)
-    flags[0:2] = b"\x00\x00"
-    for cand in range(2, isqrt(limit) + 1):
-        if flags[cand]:
-            step = cand
-            start = cand * cand
-            flags[start:limit + 1:step] = b"\x00" * ((limit - start) // step + 1)
-    return [i for i in range(2, limit + 1) if flags[i]]
+def _collect_primes(limit):
+    sieve = bytearray(b"\x01") * (limit + 1)
+    sieve[0] = 0
+    sieve[1] = 0
+    step = 2
+    while step * step <= limit:
+        if sieve[step]:
+            start = step * step
+            sieve[start:limit + 1:step] = b"\x00" * ((limit - start) // step + 1)
+        step += 1
+    return [value for value in range(2, limit + 1) if sieve[value]]
 
 
-_ALL_PRIMES = _sieve(1000)
-_SMALL_TIER = [p for p in _ALL_PRIMES if p <= 47]
-_BIG_TIER = [p for p in _ALL_PRIMES if p >= 53]
+_ALL_SMALL = _collect_primes(1000)
+_FIRST_BAND = [p for p in _ALL_SMALL if p <= 47]
+_SECOND_BAND = [p for p in _ALL_SMALL if p >= 53]
 
-_PROD_SMALL = 1
-for _p in _SMALL_TIER:
-    _PROD_SMALL *= _p
-_PROD_BIG = 1
-for _p in _BIG_TIER:
-    _PROD_BIG *= _p
+_PRODUCT_FIRST = 1
+for _p in _FIRST_BAND:
+    _PRODUCT_FIRST *= _p
 
-_MR_SMALL_CHECK = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
-_MR_FULL = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
+_PRODUCT_SECOND = 1
+for _p in _SECOND_BAND:
+    _PRODUCT_SECOND *= _p
+
 _POWER_EXPONENTS = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61)
-
-# Residue prefilter for perfect powers: for each odd exponent pick a small
-# modulus whose e-th power residues cover the smallest fraction of classes.
-# Sets are built by brute force at import, so rejection is exact: a value
-# whose residue is outside the set cannot be an e-th power.
-_POWER_FILTER = {}
-for _e in _POWER_EXPONENTS[1:]:
-    _best = None
-    for _m in (9, 7, 11, 13, 17, 19, 29, 31, 37, 41, 43, 47):
-        _res = frozenset(pow(_i, _e, _m) for _i in range(_m))
-        _frac = len(_res) / _m
-        if _best is None or _frac < _best[0]:
-            _best = (_frac, _m, _res)
-    _POWER_FILTER[_e] = (_best[1], _best[2])
+_BATCH_WIDTH = 256
+_RESTART_CEILING = 1 << 19
 
 
-def looks_prime(value):
-    if value < 2:
+def _prime_check(candidate):
+    if candidate < 2:
         return False
-    if value & 1 == 0:
-        return value == 2
-    if value % 3 == 0:
-        return value == 3
-    odd_part = value - 1
-    twos = (odd_part & -odd_part).bit_length() - 1
-    odd_part >>= twos
-    if value < 2047:
-        bases = (2,)
-    elif value < 1373653:
-        bases = (2, 3)
-    elif value < 9080191:
-        bases = (31, 73)
-    elif value < 25326001:
-        bases = (2, 3, 5)
-    elif value < 3215031751:
-        bases = (2, 3, 5, 7)
-    elif value < 4759123141:
-        bases = (2, 7, 61)
-    elif value < 2152302898747:
-        bases = (2, 3, 5, 7, 11)
-    elif value < 341550071728321:
-        bases = (2, 3, 5, 7, 11, 13, 17)
+    if candidate % 2 == 0:
+        return candidate == 2
+    if candidate % 3 == 0:
+        return candidate == 3
+
+    shifted = candidate - 1
+    twos = (shifted & -shifted).bit_length() - 1
+    odd_part = shifted >> twos
+
+    if candidate < 2152302898747:
+        witnesses = (2, 3, 5, 7, 11)
     else:
-        bases = _MR_FULL
-    for base in bases:
-        a = base % value
-        if a == 0:
+        witnesses = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
+
+    for witness in witnesses:
+        base = witness % candidate
+        if base == 0:
             continue
-        x = pow(a, odd_part, value)
-        if x == 1 or x == value - 1:
+        probe = pow(base, odd_part, candidate)
+        if probe == 1 or probe == candidate - 1:
             continue
+        survived = False
         for _ in range(twos - 1):
-            x = (x * x) % value
-            if x == value - 1:
+            probe = (probe * probe) % candidate
+            if probe == candidate - 1:
+                survived = True
                 break
-        else:
+        if not survived:
             return False
     return True
 
 
-def exact_power(value):
-    max_exp = value.bit_length() - 1
-    for exp in _POWER_EXPONENTS:
-        if exp > max_exp:
+def _integer_root(number, degree):
+    if degree == 2:
+        return isqrt(number)
+    estimate = int(round(number ** (1.0 / degree)))
+    if estimate < 1:
+        estimate = 1
+    while pow(estimate + 1, degree) <= number:
+        estimate += 1
+    while pow(estimate, degree) > number:
+        estimate -= 1
+    return estimate
+
+
+def _power_split(number):
+    residue9 = number % 9
+    for degree in _POWER_EXPONENTS:
+        if (1 << degree) > number:
             break
-        if exp == 2:
-            root = isqrt(value)
-            if root * root == value:
-                return root, 2
-            continue
-        mod, residues = _POWER_FILTER[exp]
-        if value % mod not in residues:
-            continue
-        root = int(value ** (1.0 / exp))
-        if root < 2:
-            root = 2
-        while pow(root + 1, exp) <= value:
-            root += 1
-        while pow(root, exp) > value:
-            root -= 1
-        if pow(root, exp) == value:
-            return root, exp
+        if degree % 2 == 1 and degree % 3 == 0:
+            if residue9 not in (0, 1, 8):
+                continue
+        root = _integer_root(number, degree)
+        if root >= 2 and pow(root, degree) == number:
+            return root, degree
     return None
 
 
-def brent_split(value):
-    if value & 1 == 0:
+def _brent_divisor(number):
+    if number % 2 == 0:
         return 2
-    if value % 3 == 0:
+    if number % 3 == 0:
         return 3
-    _gcd = gcd
-    v = value
-    shift = 1
+
+    polynomial_shift = 1
     while True:
         walker = 2
         anchor = walker
-        saved = walker
-        divisor = 1
-        window = 1
-        while divisor == 1:
+        checkpoint = walker
+        found = 1
+        span = 1
+        product = 1
+
+        while found == 1:
             anchor = walker
-            # Advance phase, unrolled 8x: loop overhead is a visible
-            # fraction of a step at 63-bit operand sizes.
-            remaining = window
+            remaining = span
             while remaining >= 8:
-                walker = (walker * walker + shift) % v
-                walker = (walker * walker + shift) % v
-                walker = (walker * walker + shift) % v
-                walker = (walker * walker + shift) % v
-                walker = (walker * walker + shift) % v
-                walker = (walker * walker + shift) % v
-                walker = (walker * walker + shift) % v
-                walker = (walker * walker + shift) % v
+                walker = (walker * walker + polynomial_shift) % number
+                walker = (walker * walker + polynomial_shift) % number
+                walker = (walker * walker + polynomial_shift) % number
+                walker = (walker * walker + polynomial_shift) % number
+                walker = (walker * walker + polynomial_shift) % number
+                walker = (walker * walker + polynomial_shift) % number
+                walker = (walker * walker + polynomial_shift) % number
+                walker = (walker * walker + polynomial_shift) % number
                 remaining -= 8
-            for _ in range(remaining):
-                walker = (walker * walker + shift) % v
-            consumed = 0
-            while consumed < window and divisor == 1:
-                saved = walker
-                take = window - consumed
-                if take > 256:
-                    take = 256
-                # Difference product, reduced mod v once per 8 steps
-                # (gcd with v is unchanged by reduction).
-                batch_prod = 1
-                remaining = take
-                while remaining >= 8:
-                    walker = (walker * walker + shift) % v
-                    batch_prod *= anchor - walker
-                    walker = (walker * walker + shift) % v
-                    batch_prod *= anchor - walker
-                    walker = (walker * walker + shift) % v
-                    batch_prod *= anchor - walker
-                    walker = (walker * walker + shift) % v
-                    batch_prod *= anchor - walker
-                    walker = (walker * walker + shift) % v
-                    batch_prod *= anchor - walker
-                    walker = (walker * walker + shift) % v
-                    batch_prod *= anchor - walker
-                    walker = (walker * walker + shift) % v
-                    batch_prod *= anchor - walker
-                    walker = (walker * walker + shift) % v
-                    batch_prod *= anchor - walker
-                    batch_prod %= v
-                    remaining -= 8
-                for _ in range(remaining):
-                    walker = (walker * walker + shift) % v
-                    batch_prod = batch_prod * (anchor - walker) % v
-                divisor = _gcd(batch_prod, v)
-                consumed += 256
-            window <<= 1
-            if window > 1 << 19 and divisor == 1:
-                # Tail trim: a factor below 2^32 needs ~2^17 steps on a
-                # typical polynomial; past 2^19 the polynomial is unlucky
-                # and restarting beats grinding on.
+            while remaining:
+                walker = (walker * walker + polynomial_shift) % number
+                remaining -= 1
+
+            travelled = 0
+            while travelled < span and found == 1:
+                checkpoint = walker
+                take = span - travelled
+                if take > _BATCH_WIDTH:
+                    take = _BATCH_WIDTH
+                left = take
+                while left >= 8:
+                    walker = (walker * walker + polynomial_shift) % number
+                    product = product * abs(anchor - walker) % number
+                    walker = (walker * walker + polynomial_shift) % number
+                    product = product * abs(anchor - walker) % number
+                    walker = (walker * walker + polynomial_shift) % number
+                    product = product * abs(anchor - walker) % number
+                    walker = (walker * walker + polynomial_shift) % number
+                    product = product * abs(anchor - walker) % number
+                    walker = (walker * walker + polynomial_shift) % number
+                    product = product * abs(anchor - walker) % number
+                    walker = (walker * walker + polynomial_shift) % number
+                    product = product * abs(anchor - walker) % number
+                    walker = (walker * walker + polynomial_shift) % number
+                    product = product * abs(anchor - walker) % number
+                    walker = (walker * walker + polynomial_shift) % number
+                    product = product * abs(anchor - walker) % number
+                    left -= 8
+                while left:
+                    walker = (walker * walker + polynomial_shift) % number
+                    product = product * abs(anchor - walker) % number
+                    left -= 1
+                found = gcd(product, number)
+                travelled += take
+
+            span <<= 1
+            if span > _RESTART_CEILING:
                 break
-        if divisor == v:
-            divisor = 1
-            while divisor == 1:
-                saved = (saved * saved + shift) % v
-                divisor = _gcd(anchor - saved, v)
-        if divisor != v and divisor != 1:
-            return divisor
-        shift += 1
+
+        if found == number:
+            while True:
+                checkpoint = (checkpoint * checkpoint + polynomial_shift) % number
+                found = gcd(abs(anchor - checkpoint), number)
+                if found > 1:
+                    break
+
+        if 1 < found < number:
+            return found
+        polynomial_shift += 1
 
 
-def factor_one(original):
+def _factorise(original):
     collected = []
     rest = original
-    if gcd(rest, _PROD_SMALL) > 1:
-        for p in _SMALL_TIER:
+
+    if gcd(rest, _PRODUCT_FIRST) > 1:
+        for prime in _FIRST_BAND:
+            while rest % prime == 0:
+                collected.append(prime)
+                rest //= prime
             if rest == 1:
                 break
-            while rest % p == 0:
-                collected.append(p)
-                rest //= p
+
     if rest == 1:
+        collected.sort()
         return collected
+
     if rest < 2809:
         collected.append(rest)
+        collected.sort()
         return collected
-    if gcd(rest, _PROD_BIG) > 1:
-        for p in _BIG_TIER:
-            if p * p > rest:
+
+    if gcd(rest, _PRODUCT_SECOND) > 1:
+        for prime in _SECOND_BAND:
+            if prime * prime > rest:
                 break
-            while rest % p == 0:
-                collected.append(p)
-                rest //= p
+            while rest % prime == 0:
+                collected.append(prime)
+                rest //= prime
             if rest == 1:
                 break
+
     if rest == 1:
+        collected.sort()
         return collected
+
     pending = [rest]
     while pending:
         chunk = pending.pop()
@@ -227,46 +217,51 @@ def factor_one(original):
         if chunk < 1000000:
             collected.append(chunk)
             continue
-        if looks_prime(chunk):
+        if _prime_check(chunk):
             collected.append(chunk)
             continue
-        power = exact_power(chunk)
-        if power is not None:
-            base_root, multiplicity = power
-            for _ in range(multiplicity):
-                pending.append(base_root)
+        split = _power_split(chunk)
+        if split is not None:
+            root, degree = split
+            pending.extend([root] * degree)
             continue
-        piece = brent_split(chunk)
-        pending.append(piece)
-        pending.append(chunk // piece)
+        divisor = _brent_divisor(chunk)
+        pending.append(divisor)
+        pending.append(chunk // divisor)
+
     collected.sort()
     return collected
 
 
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-    in_name = None
-    for entry in os.listdir(in_dir):
-        if entry.endswith(".in"):
-            in_name = entry
-            break
-    with open(os.path.join(in_dir, in_name), "rb") as handle:
+    source_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
+    target_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+
+    names = sorted(name for name in os.listdir(source_dir) if name.endswith(".in"))
+    chosen = names[0]
+    stem = chosen[:-3]
+
+    with open(os.path.join(source_dir, chosen), "rb") as handle:
         tokens = handle.read().split()
-    count = int(tokens[0])
-    numbers = [int(tok) for tok in tokens[1:1 + count]]
-    cache = {}
+
+    if not tokens:
+        values = []
+    else:
+        count = int(tokens[0])
+        values = [int(token) for token in tokens[1:1 + count]]
+
+    memo = {}
     lines = []
-    for num in numbers:
-        hit = cache.get(num)
-        if hit is None:
-            hit = " ".join(str(f) for f in factor_one(num))
-            cache[num] = hit
-        lines.append(hit)
-    os.makedirs(out_dir, exist_ok=True)
-    out_name = in_name[:-3] + ".out"
-    with open(os.path.join(out_dir, out_name), "w") as handle:
-        handle.write("\n".join(lines) + "\n")
+    for value in values:
+        if value not in memo:
+            memo[value] = " ".join(str(factor) for factor in _factorise(value))
+        lines.append(memo[value])
+
+    os.makedirs(target_dir, exist_ok=True)
+    with open(os.path.join(target_dir, stem + ".out"), "w") as handle:
+        for line in lines:
+            handle.write(line)
+            handle.write("\n")
 
 
 if __name__ == "__main__":

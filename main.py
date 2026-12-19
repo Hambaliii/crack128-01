@@ -28,6 +28,20 @@ _MR_SMALL_CHECK = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
 _MR_FULL = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
 _POWER_EXPONENTS = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61)
 
+# Residue prefilter for perfect powers: for each odd exponent pick a small
+# modulus whose e-th power residues cover the smallest fraction of classes.
+# Sets are built by brute force at import, so rejection is exact: a value
+# whose residue is outside the set cannot be an e-th power.
+_POWER_FILTER = {}
+for _e in _POWER_EXPONENTS[1:]:
+    _best = None
+    for _m in (9, 7, 11, 13, 17, 19, 29, 31, 37, 41, 43, 47):
+        _res = frozenset(pow(_i, _e, _m) for _i in range(_m))
+        _frac = len(_res) / _m
+        if _best is None or _frac < _best[0]:
+            _best = (_frac, _m, _res)
+    _POWER_FILTER[_e] = (_best[1], _best[2])
+
 
 def looks_prime(value):
     if value < 2:
@@ -37,10 +51,8 @@ def looks_prime(value):
     if value % 3 == 0:
         return value == 3
     odd_part = value - 1
-    twos = 0
-    while odd_part & 1 == 0:
-        odd_part >>= 1
-        twos += 1
+    twos = (odd_part & -odd_part).bit_length() - 1
+    odd_part >>= twos
     if value < 2047:
         bases = (2,)
     elif value < 1373653:
@@ -53,6 +65,8 @@ def looks_prime(value):
         bases = (2, 3, 5, 7)
     elif value < 4759123141:
         bases = (2, 7, 61)
+    elif value < 2152302898747:
+        bases = (2, 3, 5, 7, 11)
     elif value < 341550071728321:
         bases = (2, 3, 5, 7, 11, 13, 17)
     else:
@@ -83,6 +97,9 @@ def exact_power(value):
             if root * root == value:
                 return root, 2
             continue
+        mod, residues = _POWER_FILTER[exp]
+        if value % mod not in residues:
+            continue
         root = int(value ** (1.0 / exp))
         if root < 2:
             root = 2
@@ -101,6 +118,7 @@ def brent_split(value):
     if value % 3 == 0:
         return 3
     _gcd = gcd
+    v = value
     shift = 1
     while True:
         walker = 2
@@ -108,30 +126,69 @@ def brent_split(value):
         saved = walker
         divisor = 1
         window = 1
-        batch_prod = 1
-        batch_size = 128
         while divisor == 1:
             anchor = walker
-            for _ in range(window):
-                walker = (walker * walker + shift) % value
+            # Advance phase, unrolled 8x: loop overhead is a visible
+            # fraction of a step at 63-bit operand sizes.
+            remaining = window
+            while remaining >= 8:
+                walker = (walker * walker + shift) % v
+                walker = (walker * walker + shift) % v
+                walker = (walker * walker + shift) % v
+                walker = (walker * walker + shift) % v
+                walker = (walker * walker + shift) % v
+                walker = (walker * walker + shift) % v
+                walker = (walker * walker + shift) % v
+                walker = (walker * walker + shift) % v
+                remaining -= 8
+            for _ in range(remaining):
+                walker = (walker * walker + shift) % v
             consumed = 0
             while consumed < window and divisor == 1:
                 saved = walker
                 take = window - consumed
-                if take > batch_size:
-                    take = batch_size
-                for _ in range(take):
-                    walker = (walker * walker + shift) % value
-                    batch_prod = (batch_prod * abs(anchor - walker)) % value
-                divisor = _gcd(batch_prod, value)
-                consumed += batch_size
+                if take > 256:
+                    take = 256
+                # Difference product, reduced mod v once per 8 steps
+                # (gcd with v is unchanged by reduction).
+                batch_prod = 1
+                remaining = take
+                while remaining >= 8:
+                    walker = (walker * walker + shift) % v
+                    batch_prod *= anchor - walker
+                    walker = (walker * walker + shift) % v
+                    batch_prod *= anchor - walker
+                    walker = (walker * walker + shift) % v
+                    batch_prod *= anchor - walker
+                    walker = (walker * walker + shift) % v
+                    batch_prod *= anchor - walker
+                    walker = (walker * walker + shift) % v
+                    batch_prod *= anchor - walker
+                    walker = (walker * walker + shift) % v
+                    batch_prod *= anchor - walker
+                    walker = (walker * walker + shift) % v
+                    batch_prod *= anchor - walker
+                    walker = (walker * walker + shift) % v
+                    batch_prod *= anchor - walker
+                    batch_prod %= v
+                    remaining -= 8
+                for _ in range(remaining):
+                    walker = (walker * walker + shift) % v
+                    batch_prod = batch_prod * (anchor - walker) % v
+                divisor = _gcd(batch_prod, v)
+                consumed += 256
             window <<= 1
-        if divisor == value:
+            if window > 1 << 19 and divisor == 1:
+                # Tail trim: a factor below 2^32 needs ~2^17 steps on a
+                # typical polynomial; past 2^19 the polynomial is unlucky
+                # and restarting beats grinding on.
+                break
+        if divisor == v:
             divisor = 1
             while divisor == 1:
-                saved = (saved * saved + shift) % value
-                divisor = _gcd(abs(anchor - saved), value)
-        if divisor != value:
+                saved = (saved * saved + shift) % v
+                divisor = _gcd(anchor - saved, v)
+        if divisor != v and divisor != 1:
             return divisor
         shift += 1
 
